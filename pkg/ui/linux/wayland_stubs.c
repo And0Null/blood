@@ -13,4 +13,8 @@ uint64_t blood_linux_layer_active(uint64_t handle) {
     (void)handle;
     return 0;
 }
+uint64_t blood_linux_drain_drops(uint8_t *out, uint64_t cap) {
+    (void)out; (void)cap;
+    return 0;
+}
 #endif

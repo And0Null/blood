@@ -40,10 +40,11 @@ priv struct LayerRequest {
     output: u32
 }
 
-/// Native extension for `Window.open_layer` and `Window.uses_layer_shell`.
+/// Native extension for `Window.open_layer`, `Window.uses_layer_shell`, and Wayland file drops.
 pub extern service WaylandHost {
     priv fn stage(request: [LayerRequest]) = "blood_linux_stage_layer"
     priv fn active(handle: u64) -> u64 = "blood_linux_layer_active"
+    priv fn drain_drops(mut out: [u8]) -> u64 = "blood_linux_drain_drops"
 }
 
 priv fn layer_request(mode: ui.SurfaceMode, options: ui.WaylandOptions) -> LayerRequest {
@@ -92,4 +93,9 @@ pub fn Window.open_layer(w: f32, h: f32, title: str, theme: ui.tokens.Theme, mod
 pub fn Window.uses_layer_shell(sh: ui.Window) -> bool needs { ui.WaylandHost } {
     let handle = sh.core.host_handle()
     handle != 0 && ui.WaylandHost.active(handle) != 0
+}
+
+/// Drains queued Wayland `text/uri-list` drop payloads into `out`, returning bytes written.
+pub fn drain_dropped_uris(mut out: [u8]) -> u64 needs { ui.WaylandHost } {
+    ui.WaylandHost.drain_drops(mut out)
 }

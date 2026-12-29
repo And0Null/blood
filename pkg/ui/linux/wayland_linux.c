@@ -73,6 +73,7 @@ typedef struct WlClipOffer {
     char                  mime[WL_CLIP_MIME_CAP];
     int                   rank;
     uint64_t              self_token;
+    bool                  has_uri_list;
 } WlClipOffer;
 
 typedef struct WlClipState {
@@ -89,6 +90,8 @@ typedef struct WlClipState {
     char                           sel_mime[WL_CLIP_MIME_CAP];
     int                            sel_rank;
     struct wl_data_offer          *dnd_offer;
+    bool                           dnd_has_uri_list;
+    uint32_t                       dnd_serial;
     WlClipOffer                    pending_offers[WL_CLIP_PENDING_CAP];
     uint32_t                       last_serial;
     bool                           has_serial;
@@ -103,9 +106,49 @@ typedef struct WlClipState {
     uint64_t                       pend_ns;
 } WlClipState;
 
+#define WL_DROP_BUF_CAP (256u * 1024u)
+
 static pthread_mutex_t g_wl_clip_mu = PTHREAD_MUTEX_INITIALIZER;
 static WlClipState     g_wl_clip[UI_MAX_WINDOWS];
 static uint64_t        g_wl_clip_nonce = 0uLL;
+static uint8_t         g_wl_drop_buf[WL_DROP_BUF_CAP];
+static size_t          g_wl_drop_len = 0u;
+
+static void wl_drop_append(const uint8_t *data, size_t len) {
+    if (!data || len == 0u) return;
+    bool need_nl = data[len - 1u] != '\n';
+    size_t total = len + (need_nl ? 1u : 0u);
+    pthread_mutex_lock(&g_wl_clip_mu);
+    if (total <= WL_DROP_BUF_CAP - g_wl_drop_len) {
+        memcpy(g_wl_drop_buf + g_wl_drop_len, data, len);
+        g_wl_drop_len += len;
+        if (need_nl) g_wl_drop_buf[g_wl_drop_len++] = '\n';
+    }
+    pthread_mutex_unlock(&g_wl_clip_mu);
+}
+
+#ifdef UI_LINUX_SHELL_UNITY
+uint64_t blood_linux_drain_drops(uint8_t *out, uint64_t cap) {
+    pthread_mutex_lock(&g_wl_clip_mu);
+    if (!out || cap == 0uLL || g_wl_drop_len == 0u) {
+        pthread_mutex_unlock(&g_wl_clip_mu);
+        return 0uLL;
+    }
+    size_t take = g_wl_drop_len;
+    if (take > (size_t)cap) {
+        take = (size_t)cap;
+        while (take > 0u && g_wl_drop_buf[take - 1u] != '\n') take--;
+        if (take == 0u) take = (size_t)cap;
+    }
+    memcpy(out, g_wl_drop_buf, take);
+    if (take < g_wl_drop_len) {
+        memmove(g_wl_drop_buf, g_wl_drop_buf + take, g_wl_drop_len - take);
+    }
+    g_wl_drop_len -= take;
+    pthread_mutex_unlock(&g_wl_clip_mu);
+    return (uint64_t)take;
+}
+#endif
 
 UI_LINUX_INTERNAL uint64_t wayland_clipboard_read(LinuxShell *s, uint8_t *out, uint64_t cap);
 UI_LINUX_INTERNAL uint64_t wayland_clipboard_write(LinuxShell *s, const uint8_t *text, size_t len);
@@ -348,18 +391,40 @@ static void wl_clip_record_mime(char *dst, size_t dst_cap, int *rank_io, const c
     *rank_io = rk;
 }
 
+static void wl_dnd_accept(WlClipState *cs, struct wl_data_offer *id, uint32_t ser, bool has_uri) {
+    if (!cs || !id) return;
+    if (has_uri) {
+        wl_data_offer_accept(id, ser, "text/uri-list");
+        if (cs->mgr_ver >= 3u) {
+            wl_data_offer_set_actions(
+                id,
+                WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY,
+                WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY
+            );
+        }
+    } else {
+        wl_data_offer_accept(id, ser, NULL);
+    }
+}
+
 static void wl_clip_offer_ev(void *d, struct wl_data_offer *offer, const char *mime) {
     WlClipState *cs = (WlClipState *)d;
     if (!cs || !offer || !mime) return;
+    bool is_uri = strcmp(mime, "text/uri-list") == 0;
     uint64_t tok = wl_clip_parse_self_mime(mime);
     for (uint32_t i = 0u; i < WL_CLIP_PENDING_CAP; i++) {
         if (cs->pending_offers[i].offer == offer) {
+            if (is_uri) cs->pending_offers[i].has_uri_list = true;
             if (tok != 0uLL) cs->pending_offers[i].self_token = tok;
             else wl_clip_record_mime(
                 cs->pending_offers[i].mime, WL_CLIP_MIME_CAP, &cs->pending_offers[i].rank, mime
             );
             return;
         }
+    }
+    if (cs->dnd_offer == offer && is_uri) {
+        cs->dnd_has_uri_list = true;
+        wl_dnd_accept(cs, offer, cs->dnd_serial, true);
     }
     if (cs->sel_offer == offer) {
         if (tok != 0uLL) cs->sel_token = tok;
@@ -375,13 +440,19 @@ static const struct wl_data_offer_listener wl_clip_offer_l = {
 };
 
 static bool wl_clip_take_pending(
-    WlClipState *cs, struct wl_data_offer *id, char *mime_out, int *rank_out, uint64_t *token_out
+    WlClipState *cs,
+    struct wl_data_offer *id,
+    char *mime_out,
+    int *rank_out,
+    uint64_t *token_out,
+    bool *uri_out
 ) {
     for (uint32_t i = 0u; i < WL_CLIP_PENDING_CAP; i++) {
         if (cs->pending_offers[i].offer == id) {
             if (mime_out) memcpy(mime_out, cs->pending_offers[i].mime, WL_CLIP_MIME_CAP);
             if (rank_out) *rank_out = cs->pending_offers[i].rank;
             if (token_out) *token_out = cs->pending_offers[i].self_token;
+            if (uri_out) *uri_out = cs->pending_offers[i].has_uri_list;
             memset(&cs->pending_offers[i], 0, sizeof(cs->pending_offers[i]));
             return true;
         }
@@ -414,9 +485,13 @@ static void wl_clip_dd_enter(void *d, struct wl_data_device *dev, uint32_t ser, 
     if (!cs) { if (id) wl_data_offer_destroy(id); return; }
     if (cs->dnd_offer && cs->dnd_offer != id) wl_data_offer_destroy(cs->dnd_offer);
     cs->dnd_offer = id;
+    cs->dnd_has_uri_list = false;
+    cs->dnd_serial = ser;
     if (id) {
-        (void)wl_clip_take_pending(cs, id, NULL, NULL, NULL);
-        wl_data_offer_accept(id, ser, NULL);
+        bool has_uri = false;
+        (void)wl_clip_take_pending(cs, id, NULL, NULL, NULL, &has_uri);
+        cs->dnd_has_uri_list = has_uri;
+        wl_dnd_accept(cs, id, ser, has_uri);
     }
 }
 
@@ -427,11 +502,42 @@ static void wl_clip_dd_leave(void *d, struct wl_data_device *dev) {
         wl_data_offer_destroy(cs->dnd_offer);
         cs->dnd_offer = NULL;
     }
+    if (cs) cs->dnd_has_uri_list = false;
 }
 static void wl_clip_dd_motion(void *d, struct wl_data_device *dev, uint32_t tm, wl_fixed_t x, wl_fixed_t y) {
     (void)d; (void)dev; (void)tm; (void)x; (void)y;
 }
-static void wl_clip_dd_drop(void *d, struct wl_data_device *dev) { (void)d; (void)dev; }
+static void wl_clip_dd_drop(void *d, struct wl_data_device *dev) {
+    (void)dev;
+    WlClipState *cs = (WlClipState *)d;
+    if (!cs || !cs->dnd_offer) return;
+    if (cs->dnd_has_uri_list && cs->owner && cs->owner->wl_dpy) {
+        int fds[2];
+        if (pipe(fds) == 0) {
+            int rfl = fcntl(fds[0], F_GETFL, 0);
+            if (rfl >= 0) (void)fcntl(fds[0], F_SETFL, rfl | O_NONBLOCK);
+            for (int i = 0; i < 2; i++) {
+                int fdfl = fcntl(fds[i], F_GETFD, 0);
+                if (fdfl >= 0) (void)fcntl(fds[i], F_SETFD, fdfl | FD_CLOEXEC);
+            }
+            wl_data_offer_receive(cs->dnd_offer, "text/uri-list", fds[1]);
+            close(fds[1]);
+            if (wl_clip_flush_receive(cs->owner, fds[0])) {
+                size_t got_len = 0u;
+                uint8_t *tmp = wl_clip_read_fd(fds[0], &got_len);
+                close(fds[0]);
+                if (tmp) {
+                    wl_drop_append(tmp, got_len);
+                    free(tmp);
+                }
+            }
+        }
+        if (cs->mgr_ver >= 3u) wl_data_offer_finish(cs->dnd_offer);
+    }
+    wl_data_offer_destroy(cs->dnd_offer);
+    cs->dnd_offer = NULL;
+    cs->dnd_has_uri_list = false;
+}
 
 static void wl_clip_dd_selection(void *d, struct wl_data_device *dev, struct wl_data_offer *id) {
     (void)dev;
@@ -444,7 +550,7 @@ static void wl_clip_dd_selection(void *d, struct wl_data_device *dev, struct wl_
     cs->sel_token = 0uLL;
     if (id) {
         cs->sel_offer = id;
-        (void)wl_clip_take_pending(cs, id, cs->sel_mime, &cs->sel_rank, &cs->sel_token);
+        (void)wl_clip_take_pending(cs, id, cs->sel_mime, &cs->sel_rank, &cs->sel_token, NULL);
     }
     pthread_mutex_lock(&g_wl_clip_mu);
     wl_clip_clear_pend(cs);
@@ -1341,7 +1447,7 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
     } else if (strcmp(iface, wl_data_device_manager_interface.name) == 0) {
         WlClipState *cs = wl_clip_find(s);
         if (cs && !cs->mgr) {
-            uint32_t bind_ver = ver < 2u ? ver : 2u;
+            uint32_t bind_ver = ver < 3u ? ver : 3u;
             cs->mgr = wl_registry_bind(reg, name, &wl_data_device_manager_interface, bind_ver);
             if (cs->mgr) {
                 cs->mgr_ver = bind_ver;
