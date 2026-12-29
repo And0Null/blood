@@ -152,6 +152,8 @@ uint64_t blood_linux_drain_drops(uint8_t *out, uint64_t cap) {
 
 UI_LINUX_INTERNAL uint64_t wayland_clipboard_read(LinuxShell *s, uint8_t *out, uint64_t cap);
 UI_LINUX_INTERNAL uint64_t wayland_clipboard_write(LinuxShell *s, const uint8_t *text, size_t len);
+static bool wl_clip_flush_receive(LinuxShell *s, int read_fd);
+static uint8_t *wl_clip_read_fd(int fd, size_t *out_len);
 
 // Caller holds g_wl_clip_mu.
 static WlClipState *wl_clip_find_locked(const LinuxShell *s) {
