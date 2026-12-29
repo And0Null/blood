@@ -2612,7 +2612,11 @@ uint64_t blood_ui_panel_origin(uint64_t host, float *xy_out, uint64_t xy_cap) {
 
 uint64_t blood_ui_set_panel_origin(uint64_t host, float x, float y) {
     BORROW_SHELL(s, host);
-    return s && !s->dead && s->kind == UI_SURFACE_XCB && x11_set_panel_origin(s, x, y);
+    if (!s || s->dead) return 0u;
+    if (s->kind == UI_SURFACE_XCB) return x11_set_panel_origin(s, x, y);
+    // shortcut: Wayland has no client panel origin API, so floating panels reuse this call for xdg_toplevel_move.
+    if (s->kind == UI_SURFACE_WAYLAND && s->is_panel) return wayland_begin_move(s);
+    return 0u;
 }
 uint64_t blood_ui_hide_to_app(uint64_t host, int32_t target_pid) { (void)host; (void)target_pid; return 0u; }
 int32_t  blood_ui_launch_prev_pid(uint64_t host) { (void)host; return 0; }

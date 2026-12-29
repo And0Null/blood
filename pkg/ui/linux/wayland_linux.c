@@ -696,7 +696,26 @@ static void toplevel_min_size(LinuxShell *s) {
     float ui_sc = ui_scale_of(s);
     int32_t mw = s->min_w_pt > 0.0f ? (int32_t)lroundf(s->min_w_pt * ui_sc) : 0;
     int32_t mh = s->min_h_pt > 0.0f ? (int32_t)lroundf(s->min_h_pt * ui_sc) : 0;
+    if (s->is_panel && !s->is_overlay && s->panel_w_pt > 0u && s->panel_h_pt > 0u) {
+        int32_t pw = (int32_t)lroundf((float)s->panel_w_pt * ui_sc);
+        int32_t ph = (int32_t)lroundf((float)s->panel_h_pt * ui_sc);
+        if (mw <= 0) mw = pw;
+        if (mh <= 0) mh = ph;
+        xdg_toplevel_set_min_size(s->xdg_top, mw, mh);
+        xdg_toplevel_set_max_size(s->xdg_top, pw, ph);
+        return;
+    }
     xdg_toplevel_set_min_size(s->xdg_top, mw, mh);
+}
+
+UI_LINUX_INTERNAL uint64_t wayland_begin_move(LinuxShell *s) {
+    if (!s || s->kind != UI_SURFACE_WAYLAND || !s->xdg_top || !s->wl_seat || !s->has_btn_serial) return 0u;
+    xdg_toplevel_move(s->xdg_top, s->wl_seat, s->last_btn_serial);
+    s->has_btn_serial = false;
+    s->ptr_buttons &= (uint8_t)~(1u << UI_BUTTON_LEFT);
+    push_point(s, EV_UP, xkb_mods(s->xkb_st) | (UI_BUTTON_LEFT << UI_BUTTON_SHIFT), s->ptr_x, s->ptr_y);
+    if (s->wl_dpy) (void)wl_display_flush(s->wl_dpy);
+    return 1u;
 }
 
 UI_LINUX_INTERNAL void sync_wayland_min_size(LinuxShell *s) {
@@ -891,6 +910,10 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t ser, uint32_t t, 
         bool pressed = state == WL_POINTER_BUTTON_STATE_PRESSED;
         uint8_t bit = (uint8_t)(1u << btn);
         if (pressed) s->ptr_buttons |= bit; else s->ptr_buttons &= (uint8_t)~bit;
+        if (btn == UI_BUTTON_LEFT) {
+            s->last_btn_serial = ser;
+            s->has_btn_serial = pressed;
+        }
         push_point(s, pressed ? EV_DOWN : EV_UP, xkb_mods(s->xkb_st) | (btn << UI_BUTTON_SHIFT), s->ptr_x, s->ptr_y);
     }
 }
@@ -924,6 +947,7 @@ static void release_wl_keyboard(LinuxShell *s) {
 
 static void release_wl_pointer(LinuxShell *s) {
     // An unplugged mouse sends no leave.
+    s->has_btn_serial = false;
     if (s->ptr_inside) pointer_left(s);
     if (s->cur_dev) { wp_cursor_shape_device_v1_destroy(s->cur_dev); s->cur_dev = NULL; }
     if (!s->wl_ptr) return;
@@ -1297,7 +1321,7 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
     WaylandRegistry *state = d;
     LinuxShell *s = state->shell;
     // Freeze role before s->wl_surf exists; Wayland forbids changing a surface's role.
-    if (s->is_panel && !s->wl_surf && !state->manager && strcmp(iface, zwlr_layer_shell_v1_interface.name) == 0) {
+    if (s->is_panel && (s->is_overlay || has_staged_layer) && !s->wl_surf && !state->manager && strcmp(iface, zwlr_layer_shell_v1_interface.name) == 0) {
         state->manager = wl_registry_bind(reg, name, &zwlr_layer_shell_v1_interface, ver < 4u ? ver : 4u);
     } else if (strcmp(iface, wl_compositor_interface.name) == 0 && !s->wl_comp) {
         uint32_t bind_ver = ver < 4u ? ver : 4u;
@@ -1470,6 +1494,8 @@ UI_LINUX_INTERNAL void teardown_wayland(LinuxShell *s) {
 
 UI_LINUX_INTERNAL bool open_wayland(LinuxShell *s) {
     uint32_t init_w = s->w_pt, init_h = s->h_pt;
+    s->panel_w_pt = s->is_panel ? init_w : 0u;
+    s->panel_h_pt = s->is_panel ? init_h : 0u;
     int32_t init_rate = s->rep_rate, init_delay = s->rep_delay_ms;
     s->wl_dpy = wl_display_connect(NULL);
     if (!s->wl_dpy) return false;
